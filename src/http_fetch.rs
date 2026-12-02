@@ -48,6 +48,8 @@ impl Resolve for PublicResolver {
 impl HttpFetcher {
     pub fn new() -> anyhow::Result<Self> {
         let client = Client::builder()
+            // Avoid HTTP/2 stream protocol errors when fetching metadata from some sites.
+            .http1_only()
             .connect_timeout(Duration::from_secs(5))
             .timeout(FETCH_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())
