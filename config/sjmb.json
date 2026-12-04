@@ -8,7 +8,7 @@
     "sjm": ["*@example.com"]
   },
   "url_regex": "(https?://[\\w/',\":;!%@=\\-\\.\\~\\?\\#\\[\\]\\{\\}\\$\\&\\(\\)\\*\\+]+[^\\s'\"\\]\\}])",
-  "url_log_db": "postgres:///url",
+  "url_log_db": "postgres:///url?sslmode=disable",
   "url_blacklist": [
     "http://znc.in",
     "https://znc.in",

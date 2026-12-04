@@ -191,9 +191,9 @@ dependencies = [
 
 [[package]]
 name = "brotli"
-version = "9.1.4"
+version = "9.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b65cb6fd24c7b98e80e86782c3367ea07793c0a5d72371ecd62132c964a20938"
+checksum = "8aa80dae1bf2461007e6b64308edc7c59b1aca84e5b0fc59dc0a22606d897a86"
 dependencies = [
  "alloc-no-stdlib",
  "alloc-stdlib",
@@ -2210,7 +2210,7 @@ checksum = "33f4fe9184a62d842c9ef383018f3306d8ba224fd9d836f56d7288308847c256"
 
 [[package]]
 name = "sjmb"
-version = "1.15.4"
+version = "1.15.5"
 dependencies = [
  "anyhow",
  "build-data",
@@ -2225,6 +2225,7 @@ dependencies = [
  "rand",
  "regex",
  "reqwest",
+ "rustls",
  "serde",
  "serde_json",
  "shellexpand",
@@ -2317,6 +2318,7 @@ dependencies = [
  "log",
  "memchr",
  "percent-encoding",
+ "rustls",
  "serde",
  "serde_json",
  "sha2",
@@ -2326,6 +2328,7 @@ dependencies = [
  "tokio-stream",
  "tracing",
  "url",
+ "webpki-roots 1.0.12",
 ]
 
 [[package]]

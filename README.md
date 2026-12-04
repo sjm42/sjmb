@@ -36,7 +36,12 @@ tracking begins causes a reconnect to rebuild state safely.
 
 IRC TLS support is included using Rustls. To enable it, set `use_tls = true` and the server's TLS port (usually `6697`)
 in `irc.toml`. Omitting `use_tls` preserves plaintext operation for existing configurations. Normal certificate and
-hostname verification remain enabled. HTTPS fetching already uses Rustls; SQLx's TLS settings are unchanged.
+hostname verification remain enabled.
+
+PostgreSQL TLS uses SQLx with Rustls and AWS-LC, which prefers the hybrid post-quantum `X25519MLKEM768` key exchange.
+The `url_log_db` connection URL controls `sslmode`. SQLx defaults to `prefer` when no mode is configured, so it tries
+TLS first and allows plaintext fallback. The example uses `sslmode=disable` for a local Unix socket. Set
+`sslmode=verify-full` to require TLS and verify the server certificate and hostname.
 
 URL command templates receive `arg` (the complete command argument string) and `args` (the whitespace-separated argument
 list). The Tera 1 `slugify` filter remains available as a compatibility filter after the Tera 2 migration.
