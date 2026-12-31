@@ -289,4 +289,4 @@ To check whether direct dependency updates are available, use `cargo outdated --
 
 ## License
 
-MIT OR Apache-2.0
+Licensed under either the [MIT license](./LICENSE-MIT) or the [Apache License 2.0](./LICENSE), at your option.
