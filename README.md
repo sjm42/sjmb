@@ -1,52 +1,120 @@
 # sjmb
 
-A reconnecting IRC bot written in Rust.
+A reconnecting IRC bot written in Rust. It looks after channel operator status and invites, shows the titles of linked
+web pages, and remembers which links have been posted before.
 
 ## Features
 
-- **Auto-op/voice** — automatically grants channel operator and voice privileges based on regex ACL patterns
-- **Private-message commands** — configurable PM commands for invite, op, voice, join, nick, ACL dump, reload, and say
-- **URL title fetching** — detects URLs in channel messages and displays webpage titles
-- **Duplicate URL detection** — logs URLs to PostgreSQL and flags duplicates within a configurable time window
-- **URL commands** — template-based commands (using Tera 2) for fetching data from URLs (e.g., METAR/TAF weather reports)
-- **URL mutation** — rewrites URLs via regex rules (e.g., Twitter → Nitter)
-- **Hot-reloadable config** — reload bot configuration without restarting
-- **Channel-specific behavior** — feature flags and duplicate-url settings support wildcard defaults with per-channel overrides
-- **Throttled IRC queues** — rate-limits outgoing mode changes and messages, including duplicate `+o` suppression from tracked channel state
+- **Auto-op**: gives `+o` on join to users matching a regex ACL
+- **Requests by private message**: invite, `+o`, `+v`, and version, for everyone or as limited by ACLs and blacklists
+- **Administration by private message**: join, nick, say, ACL dump, and configuration reload, for privileged users only
+- **Page titles**: shows the title of each web page linked on a channel
+- **Duplicate links**: logs URLs to PostgreSQL and points out repeats within a configurable time
+- **URL commands**: `!command` lookups built from URL templates, such as METAR and TAF weather reports
+- **URL rewriting**: posts an alternative link by regex rules, such as Twitter → Nitter
+- **Per-channel settings**: every URL feature can be switched by channel, with `*` as the default
+- **Well-behaved**: throttled output, bounded queues, automatic reconnects, and no fetches from private networks
+- **TLS**: for IRC, PostgreSQL, and HTTPS, using Rustls
+
+See [CHANGELOG.md](./CHANGELOG.md) for what has changed between versions.
+
+## Contents
+
+- [Quick start](#quick-start)
+- [Commands](#commands)
+- [Configuration](#configuration)
+  - [Bot settings](#bot-settings)
+  - [Privileged users](#privileged-users)
+  - [URL commands](#url-commands)
+  - [URL database](#url-database)
+  - [TLS](#tls)
+- [Running](#running)
+- [Resource and network limits](#resource-and-network-limits)
+  - [Queues and output](#queues-and-output)
+  - [HTTP fetching](#http-fetching)
+  - [PostgreSQL](#postgresql)
+- [Building](#building)
+- [License](#license)
+
+## Quick start
+
+```bash
+mkdir -p ~/sjmb/config
+cp -n config/irc.toml config/sjmb.json ~/sjmb/config/
+# Edit both files: at least the server, nicknames, channels, privileged users, and ACLs
+cargo run --release --bin sjmb -- --verbose
+```
+
+The example configuration logs URLs to a local PostgreSQL database. Either create the [table](#url-database) or set
+`url_log_channels` to `false` for your channels.
+
+## Commands
+
+Send these to the bot as private messages. The names below are those of the example configuration, and each can be
+changed with the matching `cmd_*` setting. "Main channel" is the one in the `channel` setting.
+
+| Command | Who | Effect |
+| --- | --- | --- |
+| `invite` | anyone not blacklisted | Invites you to the main channel |
+| `mode_o` | anyone | Gives you `+o` on the main channel if you match `mode_o_acl`, otherwise `+v` |
+| `mode_v` | anyone | Gives you `+v` on the main channel |
+| `version` | anyone | Replies with the bot version |
+| `dumpacl` | privileged | Lists the `mode_o_acl` and `auto_o_acl` patterns |
+| `join #channel` | privileged | Joins a channel |
+| `nick newnick` | privileged | Changes the bot's nickname |
+| `reload` | privileged | Reloads `sjmb.json` |
+| `say [#channel] text` | privileged | Speaks on the given channel, or on the main channel |
+
+On channels, the bot reacts to links and to [URL commands](#url-commands) such as `!metar efhk`.
 
 ## Configuration
 
 The bot uses two configuration files:
 
-- `irc.toml` — IRC connection: server, nick, channels, encoding, and IRC client throttling options
-- `sjmb.json` — bot settings: ACLs, PM commands, URL commands, channel feature flags, duplicate URL settings, URL mutations
+- `irc.toml`: IRC connection: server, nick, channels, encoding, TLS, and IRC client throttling options
+- `sjmb.json`: bot settings: ACLs, private-message commands, and all URL features
 
-Default runtime paths are:
+See [`config/irc.toml`](./config/irc.toml) and [`config/sjmb.json`](./config/sjmb.json) for examples. The default paths
+are `$HOME/sjmb/config/irc.toml` and `$HOME/sjmb/config/sjmb.json`.
 
-- `--bot-config`: `$HOME/sjmb/config/sjmb.json`
-- `--irc-config`: `$HOME/sjmb/config/irc.toml`
+### Bot settings
 
-See [`config/sjmb.json`](./config/sjmb.json) and [`config/irc.toml`](./config/irc.toml) for examples.
+All settings in `sjmb.json` are required, except `cmd_version` and `privileged_userhosts`.
 
-Channel feature maps in `sjmb.json` support a `*` fallback entry plus per-channel overrides. URL duplicate reporting also
-uses per-channel expiry and timezone maps, with `UTC` as the example default.
+| Setting | Meaning |
+| --- | --- |
+| `channel` | Main channel for invites, `+o`, `+v`, and `say` |
+| `privileged_nicks`, `privileged_userhosts` | Who may use privileged commands, see [below](#privileged-users) |
+| `cmd_*` | Names of the private-message commands |
+| `mode_o_acl` | `user@host` regexes allowed to request `+o` |
+| `auto_o_acl` | `user@host` regexes given `+o` when they join any channel the bot is on |
+| `invite_bl_userhost`, `invite_bl_nick` | Regexes of users who are refused an invite |
+| `url_regex` | Finds URLs in messages; capture group 1 is the URL |
+| `url_blacklist` | URL prefixes to ignore |
+| `url_fetch_channels` | Where to show page titles |
+| `url_cmd_channels`, `url_cmd_list` | Where to accept [URL commands](#url-commands), and their definitions |
+| `url_mut_channels`, `url_mut_list` | Where to rewrite URLs, and the `[regex, replacement]` rules; the first match is used |
+| `url_log_channels`, `url_log_db` | Where to log URLs, and the [database](#url-database) connection URL |
+| `url_dup_complain_channels` | Where to point out duplicates; works only where URLs are logged |
+| `url_dup_expire_days` | How long a URL counts as a duplicate; 7 days if the channel has no entry |
+| `url_dup_timezone` | Time zone of the times in duplicate notices; UTC if the channel has no entry |
+| `irc_log_dir` | Currently unused |
+
+The `url_*_channels`, `url_dup_expire_days`, and `url_dup_timezone` maps take channel names as keys, and `*` as the
+fallback for other channels. Duplicate notices are written in Finnish.
+
 Nickname and channel lookups follow the server's `CASEMAPPING` (`ascii`, `strict-rfc1459`, or `rfc1459`, the default).
 Case-equivalent keys in the same configuration map are rejected when looked up. A change of case mapping after channel
 tracking begins causes a reconnect to rebuild state safely.
 
-IRC TLS support is included using Rustls. To enable it, set `use_tls = true` and the server's TLS port (usually `6697`)
-in `irc.toml`. Omitting `use_tls` preserves plaintext operation for existing configurations. Normal certificate and
-hostname verification remain enabled.
+Bot configuration is limited to 1 MiB. Command names must be unique, nonempty single words, and extraction regexes
+(`url_regex` and each `output_filter`) must include capture group 1. Optional captures that did not match are skipped.
+URL expiry days must be nonnegative and fit in the timestamp calculations. Missing `cmd_version` defaults to `version`.
 
-PostgreSQL TLS uses SQLx with Rustls and AWS-LC, which prefers the hybrid post-quantum `X25519MLKEM768` key exchange.
-The `url_log_db` connection URL controls `sslmode`. SQLx defaults to `prefer` when no mode is configured, so it tries
-TLS first and allows plaintext fallback. The example uses `sslmode=disable` for a local Unix socket. Set
-`sslmode=verify-full` to require TLS and verify the server certificate and hostname.
+### Privileged users
 
-URL command templates receive `arg` (the complete command argument string) and `args` (the whitespace-separated argument
-list). The Tera 1 `slugify` filter remains available as a compatibility filter after the Tera 2 migration.
-
-Administrative private messages can additionally require a matching `user@host` mask:
+A nickname set to `true` in `privileged_nicks` may use the privileged commands. These can additionally require a
+matching `user@host` mask:
 
 ```json
 "privileged_userhosts": {
@@ -61,13 +129,82 @@ authorization. Replace the example mask in `config/sjmb.json` with your own user
 These masks use simple wildcard syntax, with escaped regular expressions used internally. The separate existing ACL
 lists, such as `auto_o_acl` and `mode_o_acl`, continue to use regular expressions.
 
-Bot configuration is limited to 1 MiB. Command names must be unique, nonempty single words, and extraction regexes
-(`url_regex` and each `output_filter`) must include capture group 1. Optional captures that did not match are skipped.
-URL expiry days must be nonnegative and fit in the timestamp calculations. Missing `cmd_version` defaults to `version`.
-Reload prepares and validates the replacement before publishing it and updating command registrations; a failed reload
-leaves the working settings intact.
+### URL commands
+
+Each entry in `url_cmd_list` defines a channel command, called with a leading `!`:
+
+```json
+"metar": {
+  "url_tmpl": "https://fi.allmetsat.com/metar-taf/norja-ruotsi-suomi.php?icao={{args[0] | slugify | upper}}",
+  "output_filter": "(?im)<b>metar:</b>\\s*(.*)$"
+}
+```
+
+The bot renders `url_tmpl`, a [Tera](https://keats.github.io/tera/) 2 template, fetches the resulting URL, and replies
+with capture group 1 of each `output_filter` match. Templates receive `arg` (the complete command argument string)
+and `args` (the whitespace-separated argument list). The Tera 1 `slugify` filter remains available as a compatibility
+filter after the Tera 2 migration.
+
+### URL database
+
+URL logging and duplicate checks need a PostgreSQL database with a `url` table. The bot does not create or modify the
+schema, nor does it ever delete old rows. A suitable table is:
+
+```sql
+create table url (
+  id bigint generated always as identity primary key,
+  seen bigint not null,  -- Unix time in seconds
+  channel text not null,
+  nick text not null,
+  url text not null
+);
+create index on url (url, channel, seen);
+```
+
+`url_log_db` must always be a valid connection URL, but the bot connects only when it first needs the database.
+
+### TLS
+
+IRC TLS support is included using Rustls. To enable it, set `use_tls = true` and the server's TLS port (usually `6697`)
+in `irc.toml`. Omitting `use_tls` preserves plaintext operation for existing configurations. Normal certificate and
+hostname verification remain enabled.
+
+PostgreSQL TLS uses SQLx with Rustls and AWS-LC, which prefers the hybrid post-quantum `X25519MLKEM768` key exchange.
+The `url_log_db` connection URL controls `sslmode`. SQLx defaults to `prefer` when no mode is configured, so it tries
+TLS first and allows plaintext fallback. The example uses `sslmode=disable` for a local Unix socket. Set
+`sslmode=verify-full` to require TLS and verify the server certificate and hostname.
+
+## Running
+
+```bash
+cargo run --bin sjmb -- --verbose
+```
+
+| Option | Meaning |
+| --- | --- |
+| `-b`, `--bot-config` | Path of the bot configuration, by default `$HOME/sjmb/config/sjmb.json` |
+| `-i`, `--irc-config` | Path of the IRC configuration, by default `$HOME/sjmb/config/irc.toml` |
+| `-v`, `--verbose` | Log at info level |
+| `-d`, `--debug` | Log at debug level |
+| `-t`, `--trace` | Log at trace level |
+| `-h`, `--help` | Show the options |
+
+The bot reconnects after connection, registration, or session failures, reloading its state on each attempt. Connection
+setup has a 30-second deadline, and IRC registration has a 60-second deadline. Retry delays grow from 2 to 30 seconds
+with up to one second of jitter, resetting after the bot has been registered for at least a minute.
+The serial worker is scoped to its session and is cancelled when that session ends.
+
+Invalid configuration at startup ends the program with an error. The `reload` command rereads `sjmb.json`, but changes to
+`irc.toml` take effect only when the bot reconnects. Reload prepares and validates the replacement before publishing it
+and updating command registrations; a failed reload leaves the working settings intact.
+
+Logging defaults to errors only. The selected level applies to `sjmb` code; dependencies follow that level up to INFO.
+Thus `-v` retains INFO logging throughout, while `--debug` and `--trace` add detail only from this application and keep
+dependencies at INFO.
 
 ## Resource and network limits
+
+### Queues and output
 
 One serial application worker handles incoming callbacks and queued operations. The socket loop continues processing IRC
 while that worker is waiting for HTTP or PostgreSQL. The input queue holds 256 application events; operation and output
@@ -93,12 +230,15 @@ Pending operator grants are discarded if channel membership changed since the tr
 operator state is updated from server messages rather than presumed from successful queue submission.
 The bot maintains this state itself; the IRC library's redundant `channel-lists` feature is disabled.
 
+### HTTP fetching
+
 HTTP fetching uses a shared client, a 5-second connection timeout, and a 10-second overall timeout covering DNS, redirects,
 and response reading. URLs are limited to 4 KiB with at most five redirects. Non-text bodies are skipped before reading.
 The first 1 MiB of decompressed response bytes is retained, decoded according to the response charset, and bounded to
 1 MiB of UTF-8 text. Reading stops at the limit: a large page can still yield a title or complete URL-command records.
 A capture ending exactly at a truncated body boundary is skipped because it may be incomplete. Title extraction uses
-HTML tokenization without building a DOM or walking nested elements recursively.
+HTML tokenization without building a DOM or walking nested elements recursively. Fetches use HTTP/1.1, as some sites
+fail with HTTP/2.
 
 The same destination policy applies to titles, command templates, rewritten URLs, and every redirect. HTTP/HTTPS URLs
 with embedded credentials are rejected. Literal addresses and the addresses returned by the connection's DNS resolver
@@ -114,60 +254,38 @@ including mapped public IPv4 addresses. These intentionally conservative exclusi
 [IANA IPv4](https://www.iana.org/assignments/iana-ipv4-special-registry/) and
 [IPv6](https://www.iana.org/assignments/iana-ipv6-special-registry/) special-purpose registries.
 
+### PostgreSQL
+
 PostgreSQL connects lazily, so an outage does not prevent IRC startup. Pool acquisition is limited to 3 seconds;
 connections use a 5-second statement timeout and a 1-second lock timeout. Each database job has an 8-second overall
-deadline. Failed inserts/checks are logged and processing continues, without application-level retries. No retention,
-schema, index, or deduplication changes are made.
-
-## Running
-
-Show CLI options:
-
-```bash
-cargo run --bin sjmb -- --help
-```
-
-Run with the default config paths:
-
-```bash
-cargo run --bin sjmb -- --verbose
-```
-
-The bot reconnects after connection, registration, or session failures, reloading its state on each attempt. Connection
-setup has a 30-second deadline, and IRC registration has a 60-second deadline. Retry delays grow from 2 to 30 seconds
-with up to one second of jitter, resetting after the bot has been registered for at least a minute.
-The serial worker is scoped to its session and is cancelled when
-that session ends. Invalid initial configuration fails clearly. Runtime config can be reloaded with the configured
-private-message reload command.
-
-Logging defaults to errors only. Use `--verbose`, `--debug`, or `--trace` to increase log detail.
-The selected level applies to `sjmb` code; dependencies follow that level up to INFO. Thus `-v` retains INFO logging
-throughout, while `--debug` and `--trace` add detail only from this application and keep dependencies at INFO.
+deadline. Failed inserts/checks are logged and processing continues, without application-level retries.
 
 ## Building
 
-Requires stable Rust (edition 2024). PostgreSQL is required if URL logging or duplicate URL checks are enabled in the
-bot config.
+Requires a recent stable Rust toolchain with edition 2024 support. `rust-toolchain.toml` selects the stable channel.
 
 ```bash
+cargo build --release
+./install.sh    # copies the release binary to ~/sjmb/bin
+```
+
+Other builds:
+
+```bash
+cargo build --profile minsize    # optimized for size
+./build-mips                     # cross-build for mipsel-unknown-linux-musl, requires `cross`
+```
+
+Checks to run before committing:
+
+```bash
+cargo fmt
 cargo check
 cargo clippy --all-targets --all-features
 cargo test
-cargo build --release
 ```
 
-Run `cargo fmt` before committing. To check whether direct dependency updates are available, use:
-
-```bash
-cargo outdated --root-deps-only
-```
-
-Additional build options:
-
-```bash
-cargo build --profile minsize
-./build-mips
-```
+To check whether direct dependency updates are available, use `cargo outdated --root-deps-only`.
 
 ## License
 
