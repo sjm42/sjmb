@@ -52,10 +52,6 @@ tracing-subscriber = "0.3"
 url = "2.5"
 
 
-[build-dependencies]
-anyhow = "1.0"
-build-data = "0.3"
-
 [dev-dependencies]
 flate2 = "1.1"
 

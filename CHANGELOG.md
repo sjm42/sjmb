@@ -15,6 +15,9 @@ dependency updates or internal cleanup are grouped together.
 ## Unreleased
 
 - Changed: routine dependency updates in `Cargo.lock`.
+- Changed: sjmb can be built without git, such as from a source archive. The branch and commit are then shown as
+  `unknown` in the `--debug` log. Earlier the build failed.
+- Fixed: the commit shown in the `--debug` log is always the one that was built. It could be an older one.
 
 ## 1.15
 
