@@ -60,7 +60,7 @@ pub enum IrcOp {
     Invite(String, String),
     Nick(String),
     Join(String),
-    UrlCheck(DbCtx, String, String, Tz, i64),
+    UrlCheck(DbCtx, String, String, TimeZone, i64),
     UrlTitle(String, String),
     UrlLog(DbCtx, String, String, String, i64),
     UrlFetch(String, String, Regex),
@@ -412,7 +412,7 @@ pub struct BotConfig {
     #[serde(skip)]
     pub url_mut_re: Option<ReMut>,
     #[serde(skip)]
-    pub url_dup_tz: Option<HashMap<String, Tz>>,
+    pub url_dup_tz: Option<HashMap<String, TimeZone>>,
     #[serde(skip)]
     pub db: Option<DbCtx>,
 }
@@ -422,7 +422,7 @@ fn default_version_command() -> String {
 
 impl BotConfig {
     pub fn new(config_file: &str) -> anyhow::Result<Self> {
-        let now1 = Utc::now();
+        let start = std::time::Instant::now();
 
         info!("Reading config file {config_file}");
         let mut config: BotConfig = serde_json::from_slice(&read_config_file(config_file)?)?;
@@ -476,7 +476,7 @@ impl BotConfig {
         let mut url_dup_tz = HashMap::new();
         // Parse the timezones
         for (k, v) in &config.url_dup_timezone {
-            match v.as_str().parse::<Tz>() {
+            match find_timezone(v) {
                 Ok(tz) => {
                     url_dup_tz.insert(k.to_string(), tz);
                 }
@@ -489,7 +489,7 @@ impl BotConfig {
 
         info!(
             "New runtime config successfully created in {} ms.",
-            Utc::now().signed_duration_since(now1).num_milliseconds()
+            start.elapsed().as_millis()
         );
         debug!("New BotConfig:\n{config:#?}");
 
@@ -500,7 +500,7 @@ impl BotConfig {
             if *days < 0
                 || days
                     .checked_mul(86400)
-                    .and_then(|seconds| Utc::now().timestamp().checked_sub(seconds))
+                    .and_then(|seconds| Timestamp::now().as_second().checked_sub(seconds))
                     .is_none()
             {
                 bail!("URL expiry days must be nonnegative and fit in a timestamp");
@@ -1142,12 +1142,13 @@ impl IrcBot {
                                 &channel,
                                 mapping,
                             )?
-                            .unwrap_or(&Tz::UTC);
+                            .cloned()
+                            .unwrap_or(TimeZone::UTC);
                             queued_actions.push(QueuedAction::Op(IrcOp::UrlCheck(
                                 db.clone(),
                                 url_s.clone(),
                                 channel.to_owned(),
-                                tz.to_owned(),
+                                tz,
                                 expire_days.to_owned(),
                             )));
                         }
@@ -1157,7 +1158,7 @@ impl IrcBot {
                             url_s.clone(),
                             channel.to_owned(),
                             nick.to_owned(),
-                            Utc::now().timestamp(),
+                            Timestamp::now().as_second(),
                         );
                         debug!("New op: {op:?}");
                         queued_actions.push(QueuedAction::Op(op));
@@ -1305,7 +1306,7 @@ async fn op_handle_urlcheck(
     db: DbCtx,
     url: String,
     channel: String,
-    tz: Tz,
+    tz: TimeZone,
     days: i64,
 ) -> anyhow::Result<()> {
     let seconds = days
@@ -1315,11 +1316,11 @@ async fn op_handle_urlcheck(
     if let Some(old) = db_check_url(&db, &url, &channel, seconds).await?
         && let (Some(first), Some(last)) = (old.first, old.last)
     {
-        let first = duplicate_timestamp(first, tz)?;
+        let first = duplicate_timestamp(first, &tz)?;
         let text = match old.cnt.cmp(&1) {
             Ordering::Equal => Some(format!("Wanha URL, nähty {first}")),
             Ordering::Greater => {
-                let last = duplicate_timestamp(last, tz)?;
+                let last = duplicate_timestamp(last, &tz)?;
                 Some(format!(
                     "Wanha URL, nähty {} kertaa, ensin {first} ja viimeksi {last}",
                     old.cnt
@@ -1334,15 +1335,12 @@ async fn op_handle_urlcheck(
     Ok(())
 }
 
-fn duplicate_timestamp(timestamp: i64, tz: Tz) -> anyhow::Result<String> {
-    let utc = DateTime::from_timestamp(timestamp, 0).context("invalid URL timestamp")?;
-    let local = utc.with_timezone(&tz);
-    // DateTime's Display can panic if the offset pushes a boundary timestamp out of range.
-    let naive = utc
-        .naive_utc()
-        .checked_add_offset(local.offset().fix())
-        .context("URL timestamp outside local timezone range")?;
-    Ok(format!("{naive} {}", local.offset()))
+fn duplicate_timestamp(timestamp: i64, tz: &TimeZone) -> anyhow::Result<String> {
+    // The range of Timestamp leaves room for any offset, so the local time cannot overflow.
+    let local = Timestamp::from_second(timestamp)
+        .context("invalid URL timestamp")?
+        .to_zoned_datetime(tz.clone());
+    Ok(strtime::format("%Y-%m-%d %H:%M:%S %Z", &local)?)
 }
 
 async fn op_handle_urlfetch(
@@ -1782,9 +1780,37 @@ mod tests {
     }
 
     #[test]
-    fn rejects_database_timestamps_outside_local_timezone_range() {
-        assert!(duplicate_timestamp(i64::MAX, Tz::UTC).is_err());
-        assert!(duplicate_timestamp(DateTime::<Utc>::MAX_UTC.timestamp(), "Etc/GMT-14".parse().unwrap()).is_err());
+    fn duplicate_timestamps_have_local_time_and_abbreviation() {
+        for (timestamp, name, expected) in [
+            (1628419062, "UTC", "2021-08-08 10:37:42 UTC"),
+            (1628419062, "Europe/Helsinki", "2021-08-08 13:37:42 EEST"),
+            // Both are 03:30 on the day when daylight saving ends
+            (1635640200, "Europe/Helsinki", "2021-10-31 03:30:00 EEST"),
+            (1635643800, "Europe/Helsinki", "2021-10-31 03:30:00 EET"),
+            (1628419062, "America/New_York", "2021-08-08 06:37:42 EDT"),
+            // No letters in the timezone data
+            (1628419062, "America/Sao_Paulo", "2021-08-08 07:37:42 -03"),
+        ] {
+            let tz = find_timezone(name).unwrap();
+            assert_eq!(duplicate_timestamp(timestamp, &tz).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn rejects_database_timestamps_out_of_range() {
+        let (min, max) = (Timestamp::MIN.as_second(), Timestamp::MAX.as_second());
+        let (east, west) = (
+            find_timezone("Etc/GMT-14").unwrap(),
+            find_timezone("Etc/GMT+12").unwrap(),
+        );
+        // The largest offsets do not overflow or panic at the limits
+        assert_eq!(duplicate_timestamp(max, &east).unwrap(), "9999-12-31 12:00:00 +14");
+        assert_eq!(duplicate_timestamp(min, &west).unwrap(), "-9999-01-01 13:59:59 -12");
+        for tz in [&TimeZone::UTC, &east, &west] {
+            for timestamp in [i64::MIN, min - 1, max + 1, i64::MAX] {
+                assert!(duplicate_timestamp(timestamp, tz).is_err(), "{timestamp}");
+            }
+        }
     }
 
     #[test]

@@ -14,12 +14,18 @@ dependency updates or internal cleanup are grouped together.
 
 ## Unreleased
 
+## 1.15
+
+### 1.15.6 - 2026-12-31
+
 - Changed: routine dependency updates in `Cargo.lock`.
 - Changed: sjmb can be built without git, such as from a source archive. The branch and commit are then shown as
   `unknown` in the `--debug` log. Earlier the build failed.
+- Changed: replaced the unmaintained date and time libraries chrono and chrono-tz with jiff. The IRC library still uses
+  chrono.
+- Changed: `url_dup_timezone` follows the system's timezone data, so rule changes come with system updates. Data bundled
+  in the program is used for names that the system does not have. Upper and lower case do not matter in the names.
 - Fixed: the commit shown in the `--debug` log is always the one that was built. It could be an older one.
-
-## 1.15
 
 ### 1.15.5 - 2026-12-04
 

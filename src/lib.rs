@@ -6,7 +6,7 @@ pub use std::{
     cell::Cell,
     cmp::Ordering,
     collections::{HashMap, HashSet},
-    fmt::{self, Write as FmtWrite},
+    fmt,
     fs::File,
     io::Read,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
@@ -17,10 +17,13 @@ pub use std::{
 };
 
 pub use anyhow::{Context, anyhow, bail};
-pub use chrono::{DateTime, Offset, Utc};
-pub use chrono_tz::Tz;
 pub use clap::Parser;
 pub use irc::client::prelude::{Command, Config};
+pub use jiff::{
+    Timestamp,
+    fmt::strtime,
+    tz::{TimeZone, TimeZoneDatabase},
+};
 pub use regex::Regex;
 pub use serde::{Deserialize, Serialize};
 pub use tera::{Context as TeraContext, Kwargs, State, Tera};

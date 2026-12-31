@@ -93,8 +93,8 @@ const SQL_CHECK_URL: &str = "select count(id) as cnt, min(seen) as first, max(se
 
 pub async fn db_check_url(db: &DbCtx, url: &str, chan: &str, expire_s: i64) -> anyhow::Result<Option<CheckUrl>> {
     debug!("db_check_url(): url {url}");
-    let since = Utc::now()
-        .timestamp()
+    let since = Timestamp::now()
+        .as_second()
         .checked_sub(expire_s)
         .context("URL expiry timestamp overflow")?;
     let res = timeout(

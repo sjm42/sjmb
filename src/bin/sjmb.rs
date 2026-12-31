@@ -174,7 +174,7 @@ async fn handle_open_cmd_mode_o(bot: Arc<IrcBot>, _: String, _: String, _: Strin
         )
     };
 
-    let now1 = Utc::now();
+    let start = std::time::Instant::now();
     let acl_resp = bot
         .config
         .read()
@@ -183,10 +183,7 @@ async fn handle_open_cmd_mode_o(bot: Arc<IrcBot>, _: String, _: String, _: Strin
         .as_ref()
         .ok_or_else(|| anyhow!("no mode_o_acl_rt"))?
         .re_match(&userhost);
-    debug!(
-        "ACL check took {} µs.",
-        Utc::now().signed_duration_since(now1).num_microseconds().unwrap_or(-1)
-    );
+    debug!("ACL check took {} µs.", start.elapsed().as_micros());
 
     match acl_resp {
         Some((i, s)) => {

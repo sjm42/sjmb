@@ -11,17 +11,17 @@ pub fn ts_fmt(fmt: &str, ts: i64) -> String {
     if ts == 0 {
         TS_NONE.to_string()
     } else {
-        DateTime::from_timestamp(ts, 0).map_or_else(
-            || TS_NONE.to_string(),
-            |ts| {
-                let mut result = String::new();
-                if write!(&mut result, "{}", ts.format(fmt)).is_err() {
-                    return TS_NONE.to_string();
-                }
-                result
-            },
-        )
+        // Unlike Timestamp::strftime(), this gives an error for an invalid format.
+        Timestamp::from_second(ts)
+            .and_then(|ts| strtime::format(fmt, &ts.to_zoned_datetime(TimeZone::UTC)))
+            .unwrap_or_else(|_| TS_NONE.to_string())
     }
+}
+
+/// Finds a timezone by its IANA name. The system's data is preferred as it gets updated, but it may be missing or lack
+/// some names. Jiff uses its bundled data by itself only if the system has none at all.
+pub fn find_timezone(name: &str) -> anyhow::Result<TimeZone> {
+    Ok(TimeZone::get(name).or_else(|_| TimeZoneDatabase::bundled().get(name))?)
 }
 
 pub trait TimeStampFormats {
@@ -162,5 +162,20 @@ mod tests {
     fn invalid_timestamp_formats_return_a_placeholder() {
         assert_eq!(ts_fmt("%", 1), "(none)");
         assert_eq!(ts_fmt("%Y", i64::MAX), "(none)");
+    }
+
+    #[test]
+    fn formats_timestamps_in_utc() {
+        assert_eq!(1628419062.ts_long(), "2021-08-08 10:37:42");
+        assert_eq!(1628419062.ts_short(), "Aug 08 10:37");
+        assert_eq!(1628419062.ts_short_y(), "2021 Aug 08 10:37");
+        assert_eq!(0.ts_long(), "(none)");
+    }
+
+    #[test]
+    fn finds_timezones_and_rejects_unknown_names() {
+        assert!(find_timezone("Europe/Helsinki").is_ok());
+        assert!(find_timezone("US/Pacific").is_ok());
+        assert!(find_timezone("Europe/Nowhere").is_err());
     }
 }
