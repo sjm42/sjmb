@@ -16,6 +16,10 @@ dependency updates or internal cleanup are grouped together.
 
 ## 1.15
 
+### 1.15.7 - 2027-01-01
+
+- Changed: routine dependency updates in `Cargo.lock`, including jiff 1.2.
+
 ### 1.15.6 - 2026-12-31
 
 - Changed: routine dependency updates in `Cargo.lock`.
