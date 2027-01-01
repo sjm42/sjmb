@@ -2,7 +2,9 @@
 
 use futures::{future::BoxFuture, prelude::*};
 use irc::client::prelude::{ChannelMode, Client, Message, Mode, Prefix, Response, Sender};
+use url::Url;
 
+use crate::html_title::{TITLE_BYTES, extract_x_embed};
 use crate::*;
 
 const INITIAL_HANDLERS: usize = 8;
@@ -1366,13 +1368,83 @@ async fn op_handle_urlfetch(
 }
 
 async fn op_handle_urltitle(bot: Arc<IrcBot>, url: String, channel: String) -> anyhow::Result<()> {
-    if let Some(text) = bot.http.get_text(&url).await?
-        && let Some(title) = extract_title(&text.body)
-        && title != url
-    {
+    let title = if let Some(oembed) = x_oembed_url(&url) {
+        bot.http
+            .get_json::<XEmbed>(oembed.as_str())
+            .await?
+            .and_then(XEmbed::preview)
+    } else {
+        bot.http
+            .get_text(&url)
+            .await?
+            .and_then(|text| extract_title(&text.body))
+    };
+    if let Some(title) = title.filter(|title| title != &url) {
         bot.new_msg(&channel, &format!("\"{title}\"")).await?;
     }
     Ok(())
+}
+
+fn x_oembed_url(input: &str) -> Option<Url> {
+    if input.len() > MAX_URL_BYTES {
+        return None;
+    }
+    let url = Url::parse(input).ok()?;
+    if !matches!(url.scheme(), "http" | "https")
+        || !matches!(
+            url.host_str()?,
+            "x.com" | "www.x.com" | "mobile.x.com" | "twitter.com" | "www.twitter.com" | "mobile.twitter.com"
+        )
+        || url.port().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return None;
+    }
+
+    let (account, path) = url.path().strip_prefix('/')?.split_once('/')?;
+    if account.is_empty() || !account.bytes().all(|ch| ch.is_ascii_alphanumeric() || ch == b'_') {
+        return None;
+    }
+    let path = if account == "i" {
+        path.strip_prefix("web/").unwrap_or(path)
+    } else {
+        path
+    };
+    let id = path.strip_prefix("status/")?.split('/').next()?;
+    if !id.bytes().all(|ch| ch.is_ascii_digit()) {
+        return None;
+    }
+    let id: u64 = id.parse().ok()?;
+    let post = format!("https://x.com/i/status/{id}");
+    let mut oembed = Url::parse("https://publish.x.com/oembed").expect("valid X oEmbed URL");
+    oembed.query_pairs_mut().extend_pairs([
+        ("url", post.as_str()),
+        ("omit_script", "true"),
+        ("hide_thread", "true"),
+        ("dnt", "true"),
+    ]);
+    Some(oembed)
+}
+
+#[derive(Deserialize)]
+struct XEmbed {
+    author_name: Option<String>,
+    html: String,
+}
+
+impl XEmbed {
+    fn preview(self) -> Option<String> {
+        // Leave most of the title budget for the post, even if the author name is long.
+        let author = irc_text(self.author_name.as_deref().unwrap_or_default(), 100);
+        let prefix = if author.is_empty() {
+            String::new()
+        } else {
+            format!("{author} on X: ")
+        };
+        let text = extract_x_embed(&self.html, TITLE_BYTES - prefix.len())?;
+        Some(prefix + &text)
+    }
 }
 
 #[cfg(test)]
@@ -1428,6 +1500,67 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_file(&self.0);
         }
+    }
+
+    #[test]
+    fn canonicalizes_x_post_links_for_oembed() {
+        for input in [
+            "https://x.com/author/status/2138667887971778773?s=20#fragment",
+            "https://mobile.twitter.com/author/status/2138667887971778773/photo/1",
+            "https://x.com/i/status/2138667887971778773",
+            "https://x.com/i/web/status/2138667887971778773",
+        ] {
+            let oembed = x_oembed_url(input).unwrap();
+            assert_eq!(oembed.host_str(), Some("publish.x.com"));
+            assert_eq!(oembed.path(), "/oembed");
+            let query: HashMap<_, _> = oembed.query_pairs().collect();
+            assert_eq!(query["url"], "https://x.com/i/status/2138667887971778773");
+            for flag in ["omit_script", "hide_thread", "dnt"] {
+                assert_eq!(query[flag], "true");
+            }
+        }
+
+        for input in [
+            "https://x.com/author",
+            "https://x.com/author/status/not-a-post",
+            "https://x.com/author/status/",
+            "https://x.com.example/author/status/123",
+            "https://user:pass@x.com/author/status/123",
+            "https://x.com:444/author/status/123",
+            "ftp://x.com/author/status/123",
+        ] {
+            assert!(x_oembed_url(input).is_none(), "{input}");
+        }
+    }
+
+    #[test]
+    fn formats_only_the_embedded_post_and_bounds_its_preview() {
+        let embed: XEmbed = serde_json::from_str(
+            r#"{
+                "author_name": "A\nPerson",
+                "html": "<p>Elsewhere</p><blockquote class='twitter-tweet'><p>Fish &amp; <a href='#'>chips</a><br>Lunch<script>ignored</script></p>Attribution</blockquote>"
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(embed.preview().as_deref(), Some("A Person on X: Fish & chips Lunch"));
+
+        let long = XEmbed {
+            author_name: None,
+            html: format!(
+                "<blockquote class='twitter-tweet'><p>{}</p></blockquote>",
+                "é".repeat(300)
+            ),
+        }
+        .preview()
+        .unwrap();
+        assert!(long.len() <= TITLE_BYTES + 3);
+        assert!(long.ends_with("..."));
+
+        let without_post = XEmbed {
+            author_name: Some("A Person".into()),
+            html: "<blockquote class='twitter-tweet'><a href='#'>Attribution only</a></blockquote>".into(),
+        };
+        assert!(without_post.preview().is_none());
     }
 
     #[tokio::test]

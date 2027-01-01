@@ -1,19 +1,30 @@
 // html_title.rs
 
-//! Bounded title extraction without building or recursively walking a DOM.
+//! Bounded page titles and embed text without building a DOM.
+
+use std::cell::RefCell;
 
 use html5ever::tokenizer::{
     BufferQueue, CharacterTokens, EndTag, StartTag, TagToken, Token, TokenSink, TokenSinkResult, Tokenizer,
     states::RawKind,
 };
 
-use crate::*;
-
 // Leave room for an ellipsis and the surrounding quotes in the IRC payload.
-const TITLE_BYTES: usize = 394;
+pub(crate) const TITLE_BYTES: usize = 394;
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum TitleSource {
+    #[default]
+    Page,
+    XEmbed,
+}
 
 #[derive(Default)]
 struct TitleState {
+    source: TitleSource,
+    max_bytes: usize,
+    in_embed: bool,
+    ignore_raw_text: bool,
     active: bool,
     done: bool,
     pending_space: bool,
@@ -28,29 +39,51 @@ impl TitleState {
         }
         match token {
             TagToken(tag) if tag.kind == StartTag => match tag.name.as_ref() {
-                "title" => {
+                "title" if self.source == TitleSource::Page => {
                     self.active = true;
                     return TokenSinkResult::RawData(RawKind::Rcdata);
                 }
-                "script" => return TokenSinkResult::RawData(RawKind::ScriptData),
-                "style" | "xmp" | "iframe" | "noembed" | "noframes" => {
-                    return TokenSinkResult::RawData(RawKind::Rawtext);
+                "blockquote" if self.source == TitleSource::XEmbed => {
+                    self.in_embed = tag.attrs.iter().any(|attr| {
+                        &*attr.name.local == "class"
+                            && attr
+                                .value
+                                .split_ascii_whitespace()
+                                .any(|class| class == "twitter-tweet")
+                    });
                 }
-                "textarea" => return TokenSinkResult::RawData(RawKind::Rcdata),
-                "plaintext" => return TokenSinkResult::Plaintext,
+                "p" if self.in_embed => self.active = true,
+                "br" if self.active => self.pending_space = !self.title.is_empty(),
+                "script" => return self.ignore_raw(RawKind::ScriptData),
+                "style" | "xmp" | "iframe" | "noembed" | "noframes" => return self.ignore_raw(RawKind::Rawtext),
+                "title" | "textarea" => return self.ignore_raw(RawKind::Rcdata),
+                "plaintext" => {
+                    self.ignore_raw_text = true;
+                    return TokenSinkResult::Plaintext;
+                }
                 _ => {}
             },
-            TagToken(tag) if tag.kind == EndTag && &*tag.name == "title" && self.active => {
-                self.active = false;
-                self.done = true;
+            TagToken(tag) if tag.kind == EndTag => {
+                self.ignore_raw_text = false;
+                if self.active
+                    && matches!(
+                        (self.source, tag.name.as_ref()),
+                        (TitleSource::Page, "title") | (TitleSource::XEmbed, "p" | "blockquote")
+                    )
+                {
+                    self.done = true;
+                }
+                if &*tag.name == "blockquote" {
+                    self.in_embed = false;
+                }
             }
-            CharacterTokens(text) if self.active => {
+            CharacterTokens(text) if self.active && !self.ignore_raw_text => {
                 for ch in text.chars() {
                     if ch.is_whitespace() {
                         self.pending_space = !self.title.is_empty();
                     } else if !ch.is_control() {
                         let needed = ch.len_utf8() + usize::from(self.pending_space);
-                        if self.title.len() + needed > TITLE_BYTES {
+                        if self.title.len() + needed > self.max_bytes {
                             self.truncated = true;
                             self.done = true;
                             break;
@@ -67,41 +100,49 @@ impl TitleState {
         }
         TokenSinkResult::Continue
     }
+
+    fn ignore_raw(&mut self, kind: RawKind) -> TokenSinkResult<()> {
+        self.ignore_raw_text = true;
+        TokenSinkResult::RawData(kind)
+    }
 }
 
-#[derive(Default)]
-struct TitleSink {
-    state: Cell<TitleState>,
-    done: Cell<bool>,
-}
+struct TitleSink(RefCell<TitleState>);
 
 impl TokenSink for TitleSink {
     type Handle = ();
 
     fn process_token(&self, token: Token, _: u64) -> TokenSinkResult<()> {
-        // html5ever's sink API takes &self. Move the state through a Cell rather
-        // than relying on runtime borrow checks or sharing it across threads.
-        let mut state = self.state.take();
-        let result = state.process_token(token);
-        self.done.set(state.done);
-        self.state.set(state);
-        result
+        self.0.borrow_mut().process_token(token)
     }
 }
 
 pub fn extract_title(body: &str) -> Option<String> {
-    let tokenizer = Tokenizer::new(TitleSink::default(), Default::default());
+    extract(body, TitleSource::Page, TITLE_BYTES)
+}
+
+pub(crate) fn extract_x_embed(body: &str, max_bytes: usize) -> Option<String> {
+    extract(body, TitleSource::XEmbed, max_bytes)
+}
+
+fn extract(body: &str, source: TitleSource, max_bytes: usize) -> Option<String> {
+    let sink = TitleSink(RefCell::new(TitleState {
+        source,
+        max_bytes,
+        ..Default::default()
+    }));
+    let tokenizer = Tokenizer::new(sink, Default::default());
     // Feed small chunks so a title near the start avoids scanning the remaining body.
     let mut offset = 0;
     let queue = BufferQueue::default();
-    while offset < body.len() && !tokenizer.sink.done.get() {
+    while offset < body.len() && !tokenizer.sink.0.borrow().done {
         let end = body.floor_char_boundary((offset + 4096).min(body.len()));
         queue.push_back(body[offset..end].into());
         let _ = tokenizer.feed(&queue);
         offset = end;
     }
     tokenizer.end();
-    let sink = tokenizer.sink.state.into_inner();
+    let sink = tokenizer.sink.0.into_inner();
     if sink.title.is_empty() {
         None
     } else if sink.truncated {

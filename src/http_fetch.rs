@@ -7,6 +7,7 @@ use reqwest::{
     dns::{Addrs, Name, Resolve, Resolving},
     header,
 };
+use serde::de::DeserializeOwned;
 use url::{Host, Url};
 
 use crate::*;
@@ -25,6 +26,21 @@ pub struct HttpFetcher {
 pub struct FetchedText {
     pub body: String,
     pub truncated: bool,
+}
+
+#[derive(Clone, Copy)]
+enum BodyFormat {
+    Text,
+    Json,
+}
+
+impl BodyFormat {
+    fn accepts(self, media_type: &str) -> bool {
+        match self {
+            Self::Text => media_type.starts_with("text/") || media_type == "application/xhtml+xml",
+            Self::Json => media_type == "application/json",
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -62,12 +78,27 @@ impl HttpFetcher {
     }
 
     pub async fn get_text(&self, input: &str) -> anyhow::Result<Option<FetchedText>> {
-        timeout(FETCH_TIMEOUT, self.get_text_inner(input))
+        self.get_body(input, BodyFormat::Text).await
+    }
+
+    pub(crate) async fn get_json<T: DeserializeOwned>(&self, input: &str) -> anyhow::Result<Option<T>> {
+        let Some(body) = self
+            .get_body(input, BodyFormat::Json)
+            .await?
+            .filter(|body| !body.truncated)
+        else {
+            return Ok(None);
+        };
+        Ok(Some(serde_json::from_str(&body.body)?))
+    }
+
+    async fn get_body(&self, input: &str, format: BodyFormat) -> anyhow::Result<Option<FetchedText>> {
+        timeout(FETCH_TIMEOUT, self.get_body_inner(input, format))
             .await
             .context("HTTP fetch timed out")?
     }
 
-    async fn get_text_inner(&self, input: &str) -> anyhow::Result<Option<FetchedText>> {
+    async fn get_body_inner(&self, input: &str, format: BodyFormat) -> anyhow::Result<Option<FetchedText>> {
         if input.len() > MAX_URL_BYTES {
             bail!("URL exceeds {MAX_URL_BYTES} bytes");
         }
@@ -98,7 +129,7 @@ impl HttpFetcher {
                 .to_str()?
                 .to_owned();
             let media = content_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
-            if !media.starts_with("text/") && media != "application/xhtml+xml" {
+            if !format.accepts(&media) {
                 return Ok(None);
             }
             let mut bytes = Vec::new();
@@ -279,6 +310,27 @@ mod tests {
             .unwrap();
         server.abort();
         assert!(result.is_none());
+    }
+
+    #[tokio::test]
+    async fn accepts_json_only_for_json_requests_and_rejects_truncated_json() {
+        let headers = "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8";
+        let body = br#"{"html":"example"}"#;
+        let (fetcher, url, server) = fixture(headers, Some(body.to_vec())).await;
+        assert!(fetcher.get_text(&url).await.unwrap().is_none());
+        server.await.unwrap();
+
+        let (fetcher, url, server) = fixture(headers, Some(body.to_vec())).await;
+        let json = fetcher.get_json::<serde_json::Value>(&url).await.unwrap().unwrap();
+        assert_eq!(json["html"], "example");
+        server.await.unwrap();
+
+        // A syntactically valid prefix must still be rejected if the body reached the byte limit.
+        let mut oversized = body.to_vec();
+        oversized.resize(BODY_LIMIT + 1, b' ');
+        let (fetcher, url, server) = fixture(headers, Some(oversized)).await;
+        assert!(fetcher.get_json::<serde_json::Value>(&url).await.unwrap().is_none());
+        server.await.unwrap();
     }
 
     #[tokio::test]

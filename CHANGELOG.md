@@ -16,6 +16,11 @@ dependency updates or internal cleanup are grouped together.
 
 ## 1.15
 
+### 1.15.8 - 2027-01-01
+
+- Fixed: public X and Twitter post links now show the author and a post excerpt via X's oEmbed API. Existing preview
+  settings apply.
+
 ### 1.15.7 - 2027-01-01
 
 - Changed: routine dependency updates in `Cargo.lock`, including jiff 1.2.
