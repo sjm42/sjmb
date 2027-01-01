@@ -79,7 +79,7 @@ are `$HOME/sjmb/config/irc.toml` and `$HOME/sjmb/config/sjmb.json`.
 
 ### Bot settings
 
-All settings in `sjmb.json` are required, except `cmd_version` and `privileged_userhosts`.
+All settings in `sjmb.json` are required, except `cmd_version`, `privileged_userhosts`, and `url_log_metadata`.
 
 | Setting | Meaning |
 | --- | --- |
@@ -95,6 +95,7 @@ All settings in `sjmb.json` are required, except `cmd_version` and `privileged_u
 | `url_cmd_channels`, `url_cmd_list` | Where to accept [URL commands](#url-commands), and their definitions |
 | `url_mut_channels`, `url_mut_list` | Where to rewrite URLs, and the `[regex, replacement]` rules; the first match is used |
 | `url_log_channels`, `url_log_db` | Where to log URLs, and the [database](#url-database) connection URL |
+| `url_log_metadata` | Save link preview metadata in a shared urlharvest database. Defaults to `false` |
 | `url_dup_complain_channels` | Where to point out duplicates; works only where URLs are logged |
 | `url_dup_expire_days` | How long a URL counts as a duplicate; 7 days if the channel has no entry |
 | `url_dup_timezone` | Time zone of the times in duplicate notices; UTC if the channel has no entry |
@@ -162,6 +163,14 @@ create index on url (url, channel, seen);
 ```
 
 `url_log_db` must always be a valid connection URL, but the bot connects only when it first needs the database.
+
+Set `url_log_metadata` to `true` when `url_log_db` points at a database with the urlharvest schema and the bot's
+database role can insert into `url_meta` and use its ID sequence. It applies to original links on channels with both
+`url_log_channels` and `url_fetch_channels` enabled. The bot saves the title, language, and description from the preview
+response when available. It commits the URL sighting and metadata together, so `urllog_meta` can skip that sighting.
+
+These sightings reach the database after the preview fetch, which can take up to 10 seconds. If the fetch fails,
+produces no title, or PostgreSQL rejects the metadata row, the bot can record the sighting for `urllog_meta` to process.
 
 ### TLS
 

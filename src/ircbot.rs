@@ -3,6 +3,7 @@
 use futures::{future::BoxFuture, prelude::*};
 use irc::client::prelude::{ChannelMode, Client, Message, Mode, Prefix, Response, Sender};
 
+use crate::html_title::{PreviewMetadata, extract_page_metadata};
 use crate::oembed::OEmbedRequest;
 use crate::*;
 
@@ -64,6 +65,7 @@ pub enum IrcOp {
     UrlCheck(DbCtx, String, String, TimeZone, i64),
     UrlTitle(String, String),
     UrlLog(DbCtx, String, String, String, i64),
+    UrlLogWithMetadata(DbCtx, UrlCtx),
     UrlFetch(String, String, Regex),
     Reload(String),
 }
@@ -363,6 +365,8 @@ pub struct BotConfig {
     pub url_cmd_channels: HashMap<String, bool>,
     pub url_mut_channels: HashMap<String, bool>,
     pub url_log_channels: HashMap<String, bool>,
+    #[serde(default)]
+    pub url_log_metadata: bool,
     pub url_dup_complain_channels: HashMap<String, bool>,
     pub url_dup_expire_days: HashMap<String, i64>,
     pub url_dup_timezone: HashMap<String, String>,
@@ -1130,7 +1134,10 @@ impl IrcBot {
                         }
                     }
 
-                    if let Some(true) = get_irc_wild(&cfg.url_log_channels, &channel, mapping)? {
+                    let log_url = matches!(get_irc_wild(&cfg.url_log_channels, &channel, mapping)?, Some(true));
+                    let show_title = matches!(get_irc_wild(&cfg.url_fetch_channels, &channel, mapping)?, Some(true));
+                    let log_with_metadata = log_url && show_title && cfg.url_log_metadata;
+                    if log_url {
                         let db = cfg
                             .db
                             .clone()
@@ -1154,18 +1161,25 @@ impl IrcBot {
                             )));
                         }
 
-                        let op = IrcOp::UrlLog(
-                            db,
-                            url_s.clone(),
-                            channel.to_owned(),
-                            nick.to_owned(),
-                            Timestamp::now().as_second(),
-                        );
+                        let ts = Timestamp::now().as_second();
+                        let op = if log_with_metadata {
+                            IrcOp::UrlLogWithMetadata(
+                                db,
+                                UrlCtx {
+                                    ts,
+                                    chan: channel.to_owned(),
+                                    nick: nick.to_owned(),
+                                    url: url_s.clone(),
+                                },
+                            )
+                        } else {
+                            IrcOp::UrlLog(db, url_s.clone(), channel.to_owned(), nick.to_owned(), ts)
+                        };
                         debug!("New op: {op:?}");
                         queued_actions.push(QueuedAction::Op(op));
                     }
 
-                    if let Some(true) = get_irc_wild(&cfg.url_fetch_channels, &channel, mapping)? {
+                    if show_title && !log_with_metadata {
                         queued_actions.push(QueuedAction::Op(IrcOp::UrlTitle(url_s.clone(), channel.to_owned())));
                     }
 
@@ -1277,8 +1291,12 @@ async fn op_dispatch(bot: Arc<IrcBot>, job: OpEnvelope) -> anyhow::Result<()> {
             db_add_url(&db, &UrlCtx { ts, chan, nick, url }).await?;
             None
         }
+        IrcOp::UrlLogWithMetadata(db, sighting) => {
+            op_handle_urltitle(bot.clone(), &sighting.url, &sighting.chan, Some((&db, &sighting))).await?;
+            None
+        }
         IrcOp::UrlTitle(url, channel) => {
-            op_handle_urltitle(bot.clone(), url, channel).await?;
+            op_handle_urltitle(bot.clone(), &url, &channel, None).await?;
             None
         }
         IrcOp::Reload(nick) => {
@@ -1366,19 +1384,52 @@ async fn op_handle_urlfetch(
     Ok(())
 }
 
-async fn op_handle_urltitle(bot: Arc<IrcBot>, url: String, channel: String) -> anyhow::Result<()> {
-    let title = if let Some(oembed) = OEmbedRequest::for_url(&url) {
-        oembed.preview(&bot.http).await?
+async fn fetch_url_preview(
+    http: &HttpFetcher,
+    url: &str,
+    include_metadata: bool,
+) -> anyhow::Result<Option<PreviewMetadata>> {
+    let preview = if let Some(oembed) = OEmbedRequest::for_url(url) {
+        oembed.preview(http).await?.map(PreviewMetadata::from)
     } else {
-        bot.http
-            .get_text(&url)
-            .await?
-            .and_then(|text| extract_title(&text.body))
+        http.get_text(url).await?.and_then(|text| {
+            if include_metadata {
+                extract_page_metadata(&text.body)
+            } else {
+                extract_title(&text.body).map(PreviewMetadata::from)
+            }
+        })
     };
-    if let Some(title) = title.filter(|title| title != &url) {
-        bot.new_msg(&channel, &format!("\"{title}\"")).await?;
+    Ok(preview.filter(|preview| preview.title != url))
+}
+
+async fn op_handle_urltitle(
+    bot: Arc<IrcBot>,
+    url: &str,
+    channel: &str,
+    log: Option<(&DbCtx, &UrlCtx)>,
+) -> anyhow::Result<()> {
+    let preview = match fetch_url_preview(&bot.http, url, log.is_some()).await {
+        Err(error) if log.is_some() => {
+            warn!("URL preview fetch failed in {channel}: {error:#}");
+            None
+        }
+        result => result?,
+    };
+
+    let reply = if let Some(metadata) = &preview {
+        bot.new_msg(channel, &format!("\"{}\"", metadata.title)).await.map(drop)
+    } else {
+        Ok(())
+    };
+    if let Some((db, sighting)) = log {
+        if let Some(metadata) = &preview {
+            db_add_url_with_metadata(db, sighting, metadata).await?;
+        } else {
+            db_add_url(db, sighting).await?;
+        }
     }
-    Ok(())
+    reply
 }
 
 #[cfg(test)]
@@ -1434,6 +1485,54 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_file(&self.0);
         }
+    }
+
+    #[tokio::test]
+    async fn url_metadata_combines_only_the_original_sightings_with_previews_enabled() {
+        let config = TestConfig::new();
+        config.edit(|json| {
+            json.as_object_mut().unwrap().remove("url_log_metadata");
+        });
+        assert!(!config.load().unwrap().url_log_metadata);
+        config.edit(|json| {
+            json["url_log_metadata"] = true.into();
+            json["url_log_channels"] = serde_json::json!({"#both": true, "#log": true});
+            json["url_fetch_channels"] = serde_json::json!({"#both": true, "#preview": true});
+            json["url_mut_channels"] = serde_json::json!({"#both": true});
+            json["url_mut_list"] = serde_json::json!([["^https://example.com/", "https://example.org/"]]);
+        });
+        let bot = config.mock_bot().await;
+        let mut queues = bot.queues.lock().await.take().unwrap();
+        let original = "https://example.com/link";
+        for channel in ["#both", "#log", "#preview"] {
+            bot.clone()
+                .handle_message(Incoming {
+                    message: format!(":alice!u@host PRIVMSG {channel} :{original}").parse().unwrap(),
+                    my_nick: "testbot".into(),
+                    memberships: HashMap::new(),
+                })
+                .await
+                .unwrap();
+        }
+        assert!(matches!(queues.ops.try_recv().unwrap().item.op, IrcOp::UrlCheck(..)));
+        let IrcOp::UrlLogWithMetadata(_, sighting) = queues.ops.try_recv().unwrap().item.op else {
+            panic!("expected a combined URL log and preview");
+        };
+        assert_eq!(
+            (sighting.chan.as_str(), sighting.nick.as_str(), sighting.url.as_str()),
+            ("#both", "alice", original)
+        );
+        assert!(matches!(
+            queues.ops.try_recv().unwrap().item.op,
+            IrcOp::UrlTitle(url, channel) if url == "https://example.org/link" && channel == "#both"
+        ));
+        assert!(matches!(queues.ops.try_recv().unwrap().item.op, IrcOp::UrlCheck(..)));
+        assert!(matches!(queues.ops.try_recv().unwrap().item.op, IrcOp::UrlLog(..)));
+        assert!(matches!(
+            queues.ops.try_recv().unwrap().item.op,
+            IrcOp::UrlTitle(url, channel) if url == original && channel == "#preview"
+        ));
+        assert!(queues.ops.try_recv().is_err());
     }
 
     #[tokio::test]

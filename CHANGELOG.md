@@ -7,12 +7,19 @@ dependency updates or internal cleanup are grouped together.
 ## Contents
 
 - [Unreleased](#unreleased)
-- 1.x: [1.15](#115) · [1.14](#114) · [1.13](#113) · [1.12](#112) · [1.11](#111) · [1.10](#110) · [1.9](#19) ·
+- 1.x: [1.16](#116) · [1.15](#115) · [1.14](#114) · [1.13](#113) · [1.12](#112) · [1.11](#111) · [1.10](#110) · [1.9](#19) ·
   [1.8](#18) · [1.7](#17) · [1.6](#16) · [1.5](#15) · [1.4](#14) · [1.3](#13) · [1.2](#12) · [1.1](#11) · [1.0](#10)
 - 0.x: [0.9](#09) · [0.8](#08) · [0.7](#07) · [0.6](#06) · [0.5](#05) · [0.4](#04) · [0.3](#03) · [0.2](#02) ·
   [0.1](#01)
 
 ## Unreleased
+
+## 1.16
+
+### 1.16.0 - 2027-01-01
+
+- Added: set `url_log_metadata` to save link preview metadata in a shared urlharvest database and avoid a second
+  fetch for those sightings. This applies to channels with URL logging and previews enabled.
 
 ## 1.15
 

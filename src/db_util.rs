@@ -1,10 +1,12 @@
 // db_util.rs
 
 use sqlx::{
-    Pool, Postgres,
-    postgres::{PgConnectOptions, PgPoolOptions},
+    Acquire, Pool, Postgres, Row,
+    postgres::{PgArguments, PgConnectOptions, PgPoolOptions},
+    query::Query,
 };
 
+use crate::html_title::PreviewMetadata;
 use crate::*;
 
 const DB_JOB_TIMEOUT: Duration = Duration::from_secs(8);
@@ -30,7 +32,7 @@ impl fmt::Debug for DbCtx {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct UrlCtx {
     pub ts: i64,
     pub chan: String,
@@ -56,8 +58,10 @@ where
     Ok(db)
 }
 
-const SQL_INSERT_URL: &str = "insert into url (seen, channel, nick, url) \
-    values ($1, $2, $3, $4)";
+const SQL_INSERT_URL: &str = "insert into url (seen, channel, nick, url) values ($1, $2, $3, $4)";
+const SQL_INSERT_URL_RETURNING_ID: &str =
+    "insert into url (seen, channel, nick, url) values ($1, $2, $3, $4) returning id::bigint";
+const SQL_INSERT_META: &str = "insert into url_meta (url_id, lang, title, descr) values ($1, $2, $3, $4)";
 
 pub async fn db_add_url(db: &DbCtx, ur: &UrlCtx) -> anyhow::Result<u64> {
     debug!("db_add_url({ur:?})");
@@ -68,16 +72,52 @@ pub async fn db_add_url(db: &DbCtx, ur: &UrlCtx) -> anyhow::Result<u64> {
 }
 
 async fn db_add_url_once(db: &DbCtx, ur: &UrlCtx) -> anyhow::Result<u64> {
-    let res = sqlx::query(SQL_INSERT_URL)
-        .bind(ur.ts)
-        .bind(&ur.chan)
-        .bind(&ur.nick)
-        .bind(&ur.url)
-        .execute(&db.dbc)
-        .await?;
+    let res = url_insert(SQL_INSERT_URL, ur).execute(&db.dbc).await?;
 
     info!("Urllog: inserted {} row(s)", res.rows_affected());
     Ok(res.rows_affected())
+}
+
+fn url_insert<'a>(sql: &'static str, ur: &'a UrlCtx) -> Query<'a, Postgres, PgArguments> {
+    sqlx::query(sql).bind(ur.ts).bind(&ur.chan).bind(&ur.nick).bind(&ur.url)
+}
+
+pub(crate) async fn db_add_url_with_metadata(
+    db: &DbCtx,
+    ur: &UrlCtx,
+    metadata: &PreviewMetadata,
+) -> anyhow::Result<()> {
+    timeout(DB_JOB_TIMEOUT, async {
+        let mut transaction = db.dbc.begin().await?;
+        let row = url_insert(SQL_INSERT_URL_RETURNING_ID, ur)
+            .fetch_one(&mut *transaction)
+            .await?;
+        let id: i64 = row.try_get(0)?;
+
+        // A recoverable metadata error should still leave the sighting for urllog_meta.
+        let mut savepoint = transaction.begin().await?;
+        let result = sqlx::query(SQL_INSERT_META)
+            .bind(id)
+            .bind(metadata.lang.as_deref().unwrap_or("(N/A)"))
+            .bind(&metadata.title)
+            .bind(metadata.description.as_deref().unwrap_or("(N/A)"))
+            .execute(&mut *savepoint)
+            .await;
+        match result {
+            Ok(_) => savepoint.commit().await?,
+            Err(error) => {
+                warn!("URL metadata insert failed in {}: {error:#}", ur.chan);
+                savepoint.rollback().await?;
+            }
+        }
+        transaction.commit().await
+    })
+    .await
+    .context("URL insert with metadata timed out")?
+    .with_context(|| format!("URL insert with metadata failed for channel {}", ur.chan))?;
+
+    info!("Urllog: inserted 1 row(s)");
+    Ok(())
 }
 
 #[derive(Debug, sqlx::FromRow)]
@@ -110,5 +150,63 @@ pub async fn db_check_url(db: &DbCtx, url: &str, chan: &str, expire_s: i64) -> a
 
     info!("db_check_url: {res:?}");
     Ok(res)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires SJMB_TEST_DATABASE_URL pointing at a disposable PostgreSQL database"]
+    async fn url_metadata_is_attached_to_the_exact_sighting_and_errors_leave_it_pending() {
+        let url = env::var("SJMB_TEST_DATABASE_URL").unwrap();
+        let dbc = PgPoolOptions::new().max_connections(1).connect(&url).await.unwrap();
+        sqlx::raw_sql(
+            "create temporary table url (
+                 id serial primary key, seen bigint, channel text, nick text, url text
+             );
+             create temporary table url_meta (
+                 url_id integer unique references url(id), lang text,
+                 title text check (title <> 'Rejected'), descr text
+             );",
+        )
+        .execute(&dbc)
+        .await
+        .unwrap();
+        let db = DbCtx { dbc };
+        let mut sighting = UrlCtx {
+            ts: 123,
+            chan: "#test".into(),
+            nick: "alice".into(),
+            url: "https://example.com/".into(),
+        };
+        db_add_url(&db, &sighting).await.unwrap();
+        sighting.nick = "bob".into();
+        let metadata = PreviewMetadata {
+            title: "Some title".into(),
+            lang: Some("en".into()),
+            description: None,
+        };
+        db_add_url_with_metadata(&db, &sighting, &metadata).await.unwrap();
+        sighting.nick = "carol".into();
+        db_add_url_with_metadata(&db, &sighting, &"Rejected".to_owned().into())
+            .await
+            .unwrap();
+
+        let stored: (String, String, String, String) =
+            sqlx::query_as("select nick, lang, title, descr from url join url_meta on url.id = url_meta.url_id")
+                .fetch_one(&db.dbc)
+                .await
+                .unwrap();
+        assert_eq!(stored, ("bob".into(), "en".into(), "Some title".into(), "(N/A)".into()));
+
+        let pending: Vec<String> = sqlx::query_scalar(
+            "select nick from url where not exists (select from url_meta where url.id = url_meta.url_id) order by nick",
+        )
+        .fetch_all(&db.dbc)
+        .await
+        .unwrap();
+        assert_eq!(pending, ["alice", "carol"]);
+    }
 }
 // EOF

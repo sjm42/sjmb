@@ -9,13 +9,34 @@ use html5ever::tokenizer::{
     states::RawKind,
 };
 
+use crate::util::irc_text;
+
 // Leave room for an ellipsis and the surrounding quotes in the IRC payload.
 pub(crate) const TITLE_BYTES: usize = 394;
+const LANGUAGE_BYTES: usize = 128;
+const DESCRIPTION_BYTES: usize = 4096;
+
+pub(crate) struct PreviewMetadata {
+    pub title: String,
+    pub lang: Option<String>,
+    pub description: Option<String>,
+}
+
+impl From<String> for PreviewMetadata {
+    fn from(title: String) -> Self {
+        Self {
+            title,
+            lang: None,
+            description: None,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum TitleSource {
     #[default]
     Page,
+    PageMetadata,
     XEmbed,
 }
 
@@ -26,22 +47,39 @@ struct TitleState {
     in_embed: bool,
     ignore_raw_text: bool,
     active: bool,
-    done: bool,
+    title_finished: bool,
     pending_space: bool,
     truncated: bool,
     title: String,
+    lang: Option<String>,
+    description: Option<String>,
 }
 
 impl TitleState {
     fn process_token(&mut self, token: Token) -> TokenSinkResult<()> {
-        if self.done {
+        if self.done() {
             return TokenSinkResult::Continue;
         }
         match token {
             TagToken(tag) if tag.kind == StartTag => match tag.name.as_ref() {
-                "title" if self.source == TitleSource::Page => {
+                "title" if self.source != TitleSource::XEmbed && !self.title_finished => {
                     self.active = true;
                     return TokenSinkResult::RawData(RawKind::Rcdata);
+                }
+                "html" | "body" if self.source == TitleSource::PageMetadata => {
+                    if let Some(attr) = tag.attrs.iter().find(|attr| &*attr.name.local == "lang") {
+                        self.lang = metadata_text(&attr.value, LANGUAGE_BYTES);
+                    }
+                }
+                "meta" if self.source == TitleSource::PageMetadata => {
+                    let name = ["property", "name", "http-equiv"]
+                        .iter()
+                        .find_map(|name| tag.attrs.iter().find(|attr| &*attr.name.local == *name));
+                    if name.is_some_and(|attr| attr.value.eq_ignore_ascii_case("description"))
+                        && let Some(attr) = tag.attrs.iter().find(|attr| &*attr.name.local == "content")
+                    {
+                        self.description = metadata_text(&attr.value, DESCRIPTION_BYTES);
+                    }
                 }
                 "blockquote" if self.source == TitleSource::XEmbed => {
                     self.in_embed = tag.attrs.iter().any(|attr| {
@@ -68,10 +106,11 @@ impl TitleState {
                 if self.active
                     && matches!(
                         (self.source, tag.name.as_ref()),
-                        (TitleSource::Page, "title") | (TitleSource::XEmbed, "p" | "blockquote")
+                        (TitleSource::Page | TitleSource::PageMetadata, "title")
+                            | (TitleSource::XEmbed, "p" | "blockquote")
                     )
                 {
-                    self.done = true;
+                    self.finish_title();
                 }
                 if &*tag.name == "blockquote" {
                     self.in_embed = false;
@@ -85,7 +124,7 @@ impl TitleState {
                         let needed = ch.len_utf8() + usize::from(self.pending_space);
                         if self.title.len() + needed > self.max_bytes {
                             self.truncated = true;
-                            self.done = true;
+                            self.finish_title();
                             break;
                         }
                         if self.pending_space {
@@ -101,10 +140,24 @@ impl TitleState {
         TokenSinkResult::Continue
     }
 
+    fn finish_title(&mut self) {
+        self.active = false;
+        self.title_finished = true;
+    }
+
+    fn done(&self) -> bool {
+        self.title_finished && self.source != TitleSource::PageMetadata
+    }
+
     fn ignore_raw(&mut self, kind: RawKind) -> TokenSinkResult<()> {
         self.ignore_raw_text = true;
         TokenSinkResult::RawData(kind)
     }
+}
+
+fn metadata_text(value: &str, max_bytes: usize) -> Option<String> {
+    let text = irc_text(value, max_bytes);
+    (!text.is_empty()).then_some(text)
 }
 
 struct TitleSink(RefCell<TitleState>);
@@ -118,14 +171,18 @@ impl TokenSink for TitleSink {
 }
 
 pub fn extract_title(body: &str) -> Option<String> {
-    extract(body, TitleSource::Page, TITLE_BYTES)
+    extract(body, TitleSource::Page, TITLE_BYTES).map(|metadata| metadata.title)
+}
+
+pub(crate) fn extract_page_metadata(body: &str) -> Option<PreviewMetadata> {
+    extract(body, TitleSource::PageMetadata, TITLE_BYTES)
 }
 
 pub(crate) fn extract_x_embed(body: &str, max_bytes: usize) -> Option<String> {
-    extract(body, TitleSource::XEmbed, max_bytes)
+    extract(body, TitleSource::XEmbed, max_bytes).map(|metadata| metadata.title)
 }
 
-fn extract(body: &str, source: TitleSource, max_bytes: usize) -> Option<String> {
+fn extract(body: &str, source: TitleSource, max_bytes: usize) -> Option<PreviewMetadata> {
     let sink = TitleSink(RefCell::new(TitleState {
         source,
         max_bytes,
@@ -135,21 +192,31 @@ fn extract(body: &str, source: TitleSource, max_bytes: usize) -> Option<String> 
     // Feed small chunks so a title near the start avoids scanning the remaining body.
     let mut offset = 0;
     let queue = BufferQueue::default();
-    while offset < body.len() && !tokenizer.sink.0.borrow().done {
+    while offset < body.len() && !tokenizer.sink.0.borrow().done() {
         let end = body.floor_char_boundary((offset + 4096).min(body.len()));
         queue.push_back(body[offset..end].into());
         let _ = tokenizer.feed(&queue);
         offset = end;
     }
     tokenizer.end();
-    let sink = tokenizer.sink.0.into_inner();
-    if sink.title.is_empty() {
-        None
-    } else if sink.truncated {
-        Some(format!("{}...", sink.title))
-    } else {
-        Some(sink.title)
+    let TitleState {
+        mut title,
+        truncated,
+        lang,
+        description,
+        ..
+    } = tokenizer.sink.0.into_inner();
+    if title.is_empty() {
+        return None;
     }
+    if truncated {
+        title.push_str("...");
+    }
+    Some(PreviewMetadata {
+        title,
+        lang,
+        description,
+    })
 }
 
 #[cfg(test)]
@@ -191,6 +258,24 @@ mod tests {
             let html = format!("{}<title>A &amp; B</title>", " ".repeat(padding));
             assert_eq!(extract_title(&html), Some("A & B".into()), "padding={padding}");
         }
+    }
+
+    #[test]
+    fn collects_bounded_metadata_after_the_first_title() {
+        let body = format!(
+            "<html lang='fi'><title>{}</title><script>'<meta name=description content=fake>'</script>\
+             <meta name='description' content='Fish &amp; {}'><title>Ignored</title><body lang='en'>",
+            "é".repeat(300),
+            "ö".repeat(3000)
+        );
+        let metadata = extract_page_metadata(&body).unwrap();
+        assert_eq!(Some(metadata.title), extract_title(&body));
+        assert_eq!(metadata.lang.as_deref(), Some("en"));
+        let description = metadata.description.unwrap();
+        assert!(description.starts_with("Fish & ö"));
+        assert!(description.len() <= DESCRIPTION_BYTES);
+        assert!(description.len() >= DESCRIPTION_BYTES - 1);
+        assert!(extract_page_metadata("<html lang=fi><meta name=description content=text>").is_none());
     }
 }
 // EOF

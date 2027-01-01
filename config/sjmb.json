@@ -30,6 +30,7 @@
     "*": false,
     "#chana": true
   },
+  "url_log_metadata": false,
   "url_dup_complain_channels": {
     "*": true
   },
