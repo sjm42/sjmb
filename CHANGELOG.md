@@ -16,6 +16,10 @@ dependency updates or internal cleanup are grouped together.
 
 ## 1.15
 
+### 1.15.9 - 2027-01-01
+
+- Fixed: YouTube video links now show titles via YouTube's oEmbed endpoint. Existing preview settings apply.
+
 ### 1.15.8 - 2027-01-01
 
 - Fixed: public X and Twitter post links now show the author and a post excerpt via X's oEmbed API. Existing preview

@@ -60,6 +60,7 @@ pub mod html_title;
 pub mod http_fetch;
 pub mod irc_case;
 pub mod ircbot;
+mod oembed;
 pub mod util;
 
 // EOF

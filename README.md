@@ -1,14 +1,14 @@
 # sjmb
 
 A reconnecting IRC bot written in Rust. It looks after channel operator status and invites, shows the titles of linked
-web pages and excerpts from public X posts, and remembers which links have been posted before.
+web pages and YouTube videos as well as excerpts from public X posts, and remembers which links have been posted before.
 
 ## Features
 
 - **Auto-op**: gives `+o` on join to users matching a regex ACL
 - **Requests by private message**: invite, `+o`, `+v`, and version, for everyone or as limited by ACLs and blacklists
 - **Administration by private message**: join, nick, say, ACL dump, and configuration reload, for privileged users only
-- **Link previews**: shows page titles and excerpts from public X posts linked on a channel
+- **Link previews**: shows page titles, YouTube video titles, and excerpts from public X posts linked on a channel
 - **Duplicate links**: logs URLs to PostgreSQL and points out repeats within a configurable time
 - **URL commands**: `!command` lookups built from URL templates, such as METAR and TAF weather reports
 - **URL rewriting**: posts an alternative link by regex rules, such as Twitter → Nitter
@@ -91,7 +91,7 @@ All settings in `sjmb.json` are required, except `cmd_version` and `privileged_u
 | `invite_bl_userhost`, `invite_bl_nick` | Regexes of users who are refused an invite |
 | `url_regex` | Finds URLs in messages; capture group 1 is the URL |
 | `url_blacklist` | URL prefixes to ignore |
-| `url_fetch_channels` | Where to show page titles and X post previews |
+| `url_fetch_channels` | Where to show link previews |
 | `url_cmd_channels`, `url_cmd_list` | Where to accept [URL commands](#url-commands), and their definitions |
 | `url_mut_channels`, `url_mut_list` | Where to rewrite URLs, and the `[regex, replacement]` rules; the first match is used |
 | `url_log_channels`, `url_log_db` | Where to log URLs, and the [database](#url-database) connection URL |
@@ -234,7 +234,7 @@ The bot maintains this state itself; the IRC library's redundant `channel-lists`
 
 HTTP fetching uses a shared client, a 5-second connection timeout, and a 10-second overall timeout covering DNS, redirects,
 and response reading. URLs are limited to 4 KiB with at most five redirects. Page titles and URL commands accept text
-and XHTML responses, and X post previews use JSON.
+and XHTML responses. X and YouTube previews use JSON.
 The first 1 MiB of decompressed response bytes is retained, decoded according to the response charset, and bounded to
 1 MiB of UTF-8 text. Reading stops at the limit: a large page can still yield a title or complete URL-command records.
 A capture ending exactly at a truncated body boundary is skipped because it may be incomplete. Title extraction uses
@@ -244,6 +244,10 @@ fail with HTTP/2.
 For public post links on `x.com` and `twitter.com`, the bot sends the post ID in a canonical URL to `publish.x.com`
 and uses the returned author and post text as the preview. Unavailable posts and responses with no post text are
 skipped. The preview uses the existing channel settings. [X oEmbed documentation](https://docs.x.com/x-for-websites/oembed-api)
+
+For YouTube watch, Shorts, live, embed, and `youtu.be` links, the bot looks up the video ID via `www.youtube.com/oembed`
+and displays the returned title. Videos with no available title are skipped. The lookup uses the existing channel
+settings and works without an API key. [YouTube oEmbed endpoint](https://oembed.org/providers/youtube)
 
 The same destination policy applies to titles, command templates, rewritten URLs, and every redirect. HTTP/HTTPS URLs
 with embedded credentials are rejected. Literal addresses and the addresses returned by the connection's DNS resolver
