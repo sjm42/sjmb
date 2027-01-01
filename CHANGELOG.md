@@ -16,6 +16,10 @@ dependency updates or internal cleanup are grouped together.
 
 ## 1.16
 
+### 1.16.2 - 2027-01-01
+
+- Fixed: URL logging reports separate counts for sightings and metadata written to PostgreSQL.
+
 ### 1.16.1 - 2027-01-01
 
 - Fixed: Instagram post and Reel previews use the page's Open Graph title when available, including in the shared

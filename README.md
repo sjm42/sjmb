@@ -172,6 +172,10 @@ response when available. It commits the URL sighting and metadata together, so `
 These sightings reach the database after the preview fetch, which can take up to 10 seconds. If the fetch fails,
 produces no title, or PostgreSQL rejects the metadata row, the bot can record the sighting for `urllog_meta` to process.
 
+After commit, the info log reports the number of rows inserted into each table. A saved preview produces a message
+like `Urllog: inserted 1 row into url and 1 into url_meta url_id=42`. If the metadata insert is rolled back, it reports
+`0 into url_meta`. A sighting-only insert reports the `url` count.
+
 ### TLS
 
 IRC TLS support is included using Rustls. To enable it, set `use_tls = true` and the server's TLS port (usually `6697`)

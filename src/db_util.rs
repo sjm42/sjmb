@@ -74,7 +74,7 @@ pub async fn db_add_url(db: &DbCtx, ur: &UrlCtx) -> anyhow::Result<u64> {
 async fn db_add_url_once(db: &DbCtx, ur: &UrlCtx) -> anyhow::Result<u64> {
     let res = url_insert(SQL_INSERT_URL, ur).execute(&db.dbc).await?;
 
-    info!("Urllog: inserted {} row(s)", res.rows_affected());
+    info!("Urllog: inserted {} row(s) into url", res.rows_affected());
     Ok(res.rows_affected())
 }
 
@@ -87,7 +87,7 @@ pub(crate) async fn db_add_url_with_metadata(
     ur: &UrlCtx,
     metadata: &PreviewMetadata,
 ) -> anyhow::Result<()> {
-    timeout(DB_JOB_TIMEOUT, async {
+    let (url_id, metadata_rows) = timeout(DB_JOB_TIMEOUT, async {
         let mut transaction = db.dbc.begin().await?;
         let row = url_insert(SQL_INSERT_URL_RETURNING_ID, ur)
             .fetch_one(&mut *transaction)
@@ -103,20 +103,28 @@ pub(crate) async fn db_add_url_with_metadata(
             .bind(metadata.description.as_deref().unwrap_or("(N/A)"))
             .execute(&mut *savepoint)
             .await;
-        match result {
-            Ok(_) => savepoint.commit().await?,
+        let metadata_rows = match result {
+            Ok(result) => {
+                savepoint.commit().await?;
+                result.rows_affected()
+            }
             Err(error) => {
                 warn!("URL metadata insert failed in {}: {error:#}", ur.chan);
                 savepoint.rollback().await?;
+                0
             }
-        }
-        transaction.commit().await
+        };
+        transaction.commit().await?;
+        Ok::<_, sqlx::Error>((id, metadata_rows))
     })
     .await
     .context("URL insert with metadata timed out")?
     .with_context(|| format!("URL insert with metadata failed for channel {}", ur.chan))?;
 
-    info!("Urllog: inserted 1 row(s)");
+    info!(
+        url_id,
+        "Urllog: inserted 1 row into url and {metadata_rows} into url_meta"
+    );
     Ok(())
 }
 
