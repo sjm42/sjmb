@@ -258,6 +258,9 @@ For YouTube watch, Shorts, live, embed, and `youtu.be` links, the bot looks up t
 and displays the returned title. Videos with no available title are skipped. The lookup uses the existing channel
 settings and works without an API key. [YouTube oEmbed endpoint](https://oembed.org/providers/youtube)
 
+For Instagram post and Reel links, the bot prefers a useful Open Graph title (`og:title`) from the page and falls
+back to its HTML title. The same title is saved when `url_log_metadata` applies.
+
 The same destination policy applies to titles, command templates, rewritten URLs, and every redirect. HTTP/HTTPS URLs
 with embedded credentials are rejected. Literal addresses and the addresses returned by the connection's DNS resolver
 must pass the public-address policy; a hostname with any rejected answer is refused. Environment HTTP proxies are

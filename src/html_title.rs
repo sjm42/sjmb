@@ -43,6 +43,7 @@ enum TitleSource {
 #[derive(Default)]
 struct TitleState {
     source: TitleSource,
+    prefer_open_graph: bool,
     max_bytes: usize,
     in_embed: bool,
     ignore_raw_text: bool,
@@ -51,6 +52,7 @@ struct TitleState {
     pending_space: bool,
     truncated: bool,
     title: String,
+    open_graph_title: Option<String>,
     lang: Option<String>,
     description: Option<String>,
 }
@@ -71,14 +73,27 @@ impl TitleState {
                         self.lang = metadata_text(&attr.value, LANGUAGE_BYTES);
                     }
                 }
-                "meta" if self.source == TitleSource::PageMetadata => {
+                "meta" if self.prefer_open_graph || self.source == TitleSource::PageMetadata => {
                     let name = ["property", "name", "http-equiv"]
                         .iter()
                         .find_map(|name| tag.attrs.iter().find(|attr| &*attr.name.local == *name));
-                    if name.is_some_and(|attr| attr.value.eq_ignore_ascii_case("description"))
+                    if let Some(name) = name
                         && let Some(attr) = tag.attrs.iter().find(|attr| &*attr.name.local == "content")
                     {
-                        self.description = metadata_text(&attr.value, DESCRIPTION_BYTES);
+                        if self.prefer_open_graph
+                            && self.open_graph_title.is_none()
+                            && name.value.eq_ignore_ascii_case("og:title")
+                        {
+                            self.open_graph_title = metadata_text(&attr.value, self.max_bytes).filter(|title| {
+                                !["Instagram", "Instagram photos and videos", "Log in • Instagram"]
+                                    .iter()
+                                    .any(|generic| title.eq_ignore_ascii_case(generic))
+                            });
+                        } else if self.source == TitleSource::PageMetadata
+                            && name.value.eq_ignore_ascii_case("description")
+                        {
+                            self.description = metadata_text(&attr.value, DESCRIPTION_BYTES);
+                        }
                     }
                 }
                 "blockquote" if self.source == TitleSource::XEmbed => {
@@ -146,7 +161,12 @@ impl TitleState {
     }
 
     fn done(&self) -> bool {
-        self.title_finished && self.source != TitleSource::PageMetadata
+        self.source != TitleSource::PageMetadata
+            && if self.prefer_open_graph {
+                self.open_graph_title.is_some()
+            } else {
+                self.title_finished
+            }
     }
 
     fn ignore_raw(&mut self, kind: RawKind) -> TokenSinkResult<()> {
@@ -171,21 +191,31 @@ impl TokenSink for TitleSink {
 }
 
 pub fn extract_title(body: &str) -> Option<String> {
-    extract(body, TitleSource::Page, TITLE_BYTES).map(|metadata| metadata.title)
+    extract_page_preview(body, false, false).map(|metadata| metadata.title)
 }
 
-pub(crate) fn extract_page_metadata(body: &str) -> Option<PreviewMetadata> {
-    extract(body, TitleSource::PageMetadata, TITLE_BYTES)
+pub(crate) fn extract_page_preview(
+    body: &str,
+    include_metadata: bool,
+    prefer_open_graph: bool,
+) -> Option<PreviewMetadata> {
+    let source = if include_metadata {
+        TitleSource::PageMetadata
+    } else {
+        TitleSource::Page
+    };
+    extract(body, source, TITLE_BYTES, prefer_open_graph)
 }
 
 pub(crate) fn extract_x_embed(body: &str, max_bytes: usize) -> Option<String> {
-    extract(body, TitleSource::XEmbed, max_bytes).map(|metadata| metadata.title)
+    extract(body, TitleSource::XEmbed, max_bytes, false).map(|metadata| metadata.title)
 }
 
-fn extract(body: &str, source: TitleSource, max_bytes: usize) -> Option<PreviewMetadata> {
+fn extract(body: &str, source: TitleSource, max_bytes: usize, prefer_open_graph: bool) -> Option<PreviewMetadata> {
     let sink = TitleSink(RefCell::new(TitleState {
         source,
         max_bytes,
+        prefer_open_graph,
         ..Default::default()
     }));
     let tokenizer = Tokenizer::new(sink, Default::default());
@@ -202,16 +232,21 @@ fn extract(body: &str, source: TitleSource, max_bytes: usize) -> Option<PreviewM
     let TitleState {
         mut title,
         truncated,
+        open_graph_title,
         lang,
         description,
         ..
     } = tokenizer.sink.0.into_inner();
-    if title.is_empty() {
-        return None;
-    }
-    if truncated {
-        title.push_str("...");
-    }
+    let title = match open_graph_title {
+        Some(open_graph_title) => open_graph_title,
+        None if title.is_empty() => return None,
+        None => {
+            if truncated {
+                title.push_str("...");
+            }
+            title
+        }
+    };
     Some(PreviewMetadata {
         title,
         lang,
@@ -268,14 +303,49 @@ mod tests {
             "é".repeat(300),
             "ö".repeat(3000)
         );
-        let metadata = extract_page_metadata(&body).unwrap();
+        let metadata = extract_page_preview(&body, true, false).unwrap();
         assert_eq!(Some(metadata.title), extract_title(&body));
         assert_eq!(metadata.lang.as_deref(), Some("en"));
         let description = metadata.description.unwrap();
         assert!(description.starts_with("Fish & ö"));
         assert!(description.len() <= DESCRIPTION_BYTES);
         assert!(description.len() >= DESCRIPTION_BYTES - 1);
-        assert!(extract_page_metadata("<html lang=fi><meta name=description content=text>").is_none());
+        assert!(extract_page_preview("<html lang=fi><meta name=description content=text>", true, false).is_none());
+    }
+
+    #[test]
+    fn instagram_prefers_open_graph_title_with_and_without_metadata_logging() {
+        let body = "<html lang='en'><head><title>Instagram</title>\
+            <script>\"<meta property='og:title' content='Fake'>\"</script>\
+            <meta name='description' content='2 likes: Fireworks &amp; friends'>\
+            <meta property='og:title' content='Alex on Instagram: &quot;Fireworks &amp; friends&quot;'>\
+            </head>";
+        let title = "Alex on Instagram: \"Fireworks & friends\"";
+
+        assert_eq!(extract_title(body).as_deref(), Some("Instagram"));
+        assert_eq!(extract_page_preview(body, false, true).unwrap().title, title);
+        let metadata = extract_page_preview(body, true, true).unwrap();
+        assert_eq!(metadata.title, title);
+        assert_eq!(metadata.lang.as_deref(), Some("en"));
+        assert_eq!(metadata.description.as_deref(), Some("2 likes: Fireworks & friends"));
+    }
+
+    #[test]
+    fn instagram_falls_back_to_html_title_and_bounds_open_graph_title() {
+        for meta in [
+            "",
+            "<meta property='og:title' content='  '>",
+            "<meta property='og:title' content='Instagram'>",
+        ] {
+            let body = format!("<title>Page title</title>{meta}");
+            assert_eq!(extract_page_preview(&body, false, true).unwrap().title, "Page title");
+        }
+
+        let body = format!("<meta property='og:title' content='{}'>", "é".repeat(TITLE_BYTES));
+        assert_eq!(
+            extract_page_preview(&body, false, true).unwrap().title.len(),
+            TITLE_BYTES
+        );
     }
 }
 // EOF

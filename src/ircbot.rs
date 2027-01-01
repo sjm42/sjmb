@@ -3,7 +3,7 @@
 use futures::{future::BoxFuture, prelude::*};
 use irc::client::prelude::{ChannelMode, Client, Message, Mode, Prefix, Response, Sender};
 
-use crate::html_title::{PreviewMetadata, extract_page_metadata};
+use crate::html_title::{PreviewMetadata, extract_page_preview};
 use crate::oembed::OEmbedRequest;
 use crate::*;
 
@@ -1392,15 +1392,36 @@ async fn fetch_url_preview(
     let preview = if let Some(oembed) = OEmbedRequest::for_url(url) {
         oembed.preview(http).await?.map(PreviewMetadata::from)
     } else {
-        http.get_text(url).await?.and_then(|text| {
-            if include_metadata {
-                extract_page_metadata(&text.body)
-            } else {
-                extract_title(&text.body).map(PreviewMetadata::from)
-            }
-        })
+        http.get_text(url)
+            .await?
+            .and_then(|text| extract_page_preview(&text.body, include_metadata, is_instagram_post(url)))
     };
     Ok(preview.filter(|preview| preview.title != url))
+}
+
+fn is_instagram_post(input: &str) -> bool {
+    let Ok(url) = url::Url::parse(input) else {
+        return false;
+    };
+    if !matches!(url.scheme(), "http" | "https")
+        || !matches!(
+            url.host_str(),
+            Some("instagram.com" | "www.instagram.com" | "m.instagram.com")
+        )
+    {
+        return false;
+    }
+
+    let mut path = url.path().trim_end_matches('/').split('/').skip(1);
+    let shortcode = match (path.next(), path.next(), path.next(), path.next()) {
+        (Some("p" | "reel"), Some(shortcode), None, None) => shortcode,
+        (Some(profile), Some("p" | "reel"), Some(shortcode), None) if !profile.is_empty() => shortcode,
+        _ => return false,
+    };
+    !shortcode.is_empty()
+        && shortcode
+            .bytes()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b'-' | b'_'))
 }
 
 async fn op_handle_urltitle(
@@ -1484,6 +1505,27 @@ mod tests {
     impl Drop for TestConfig {
         fn drop(&mut self) {
             let _ = fs::remove_file(&self.0);
+        }
+    }
+
+    #[test]
+    fn recognizes_instagram_post_and_reel_permalinks() {
+        for url in [
+            "https://www.instagram.com/reel/Dhpk9sMIIq7/?lqvp=MTdiampocWl5YWxpbA==",
+            "https://www.instagram.com/zain_asmat61/reel/Dhpk9sMIIq7/",
+            "https://instagram.com/p/a-b_C",
+        ] {
+            assert!(is_instagram_post(url), "{url}");
+        }
+        for url in [
+            "https://instagram.com/zain_asmat61/",
+            "https://instagram.com/stories/zain_asmat61/123/",
+            "https://instagram.com/reel/",
+            "https://instagram.com/p/a%20b/",
+            "https://instagram.com.example/reel/Dhpk9sMIIq7/",
+            "ftp://instagram.com/p/a-b_C",
+        ] {
+            assert!(!is_instagram_post(url), "{url}");
         }
     }
 

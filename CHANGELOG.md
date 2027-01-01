@@ -16,6 +16,11 @@ dependency updates or internal cleanup are grouped together.
 
 ## 1.16
 
+### 1.16.1 - 2027-01-01
+
+- Fixed: Instagram post and Reel previews use the page's Open Graph title when available, including in the shared
+  database when metadata logging is enabled.
+
 ### 1.16.0 - 2027-01-01
 
 - Added: set `url_log_metadata` to save link preview metadata in a shared urlharvest database and avoid a second
